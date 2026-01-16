@@ -38,7 +38,14 @@ function authenticateToken(req, res, next) {
       });
     }
 
-    req.user = user;
+    // Yeni tablo yapısına uyarlandı
+    req.user = {
+      userId: user.userId,
+      organizationId: user.organizationId,
+      email: user.email,
+      role: user.role,
+      off_id: 1  // Eski tablolar için geçici çözüm (tüm kullanıcılar off_id=1 ofisinde)
+    };
     next();
   });
 }

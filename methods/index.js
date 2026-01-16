@@ -23,69 +23,110 @@ const upload = multer({ storage: storage });
 
 
 function methods(app) {
-    //Giriş İşlemleri
-    app.post("/api/login", (req, res) => {
-        const { username, password, office_id } = req.body;
+    //Giriş İşlemleri - Yeni tablo yapısına uyarlandı
+    app.post("/api/login", async (req, res) => {
+        try {
+            const { email, password } = req.body;
 
-        if (!username || !password) {
-            return res
-                .status(400)
-                .json({ error: "Kullanıcı adı ve şifre gereklidir", status: "error" });
-        }
-
-        connection("users")
-            .where(function () {
-                this.where("uname", username).orWhere("email", username);
-            })
-            .andWhere("off_id", office_id)
-            .first()
-            .then((user) => {
-                if (!user) {
-                    return res.status(400).json({
-                        error: "Kullanıcı adı veya şifre hatalı",
-                        status: "error",
-                    });
-                }
-
-                bcrypt.compare(password, user.password, (err, result) => {
-                    if (err || !result) {
-                        return res.status(400).json({
-                            error: "Kullanıcı adı veya şifre hatalı",
-                            status: "error",
-                        });
-                    }
-
-                    // 🔐 RS256 ile token oluşturma
-                    const token = jwt.sign(
-                        {
-                            username: user.uname,
-                            off_id: user.off_id,
-                            role: user.role,
-                        },
-                        privateKey,
-                        {
-                            algorithm: "RS256",
-                            expiresIn: "24h",
-                        }
-                    );
-
-                    return res.status(200).json({
-                        status: "success",
-                        message: "Giriş başarılı",
-                        token: token,
-                        userid: user.id,
-                        username: user.uname,
-                        userRole: user.role,
-                        off_id: user.off_id,
-                    });
-                });
-            })
-            .catch((error) => {
-                console.error("Login error:", error);
+            if (!email || !password) {
                 return res
-                    .status(500)
-                    .json({ error: "Sunucu hatası", status: "error" });
+                    .status(400)
+                    .json({ error: "E-posta ve şifre gereklidir", status: "error" });
+            }
+
+            // Kullanıcıyı email ile ara
+            const user = await connection('users')
+                .join('organizations', 'users.organization_id', 'organizations.id')
+                .select(
+                    'users.id',
+                    'users.name',
+                    'users.email',
+                    'users.password_hash',
+                    'users.role',
+                    'users.is_active',
+                    'organizations.id as organization_id',
+                    'organizations.name as organization_name'
+                )
+                .where('users.email', email)
+                .first();
+
+            if (!user) {
+                return res.status(400).json({
+                    error: "E-posta veya şifre hatalı",
+                    status: "error",
+                });
+            }
+
+            if (!user.is_active) {
+                return res.status(403).json({
+                    error: "Hesabınız devre dışıdır. Destek ile iletişime geçiniz.",
+                    status: "error",
+                });
+            }
+
+            // Şifre kontrol
+            const passwordMatch = await bcrypt.compare(password, user.password_hash);
+            
+            if (!passwordMatch) {
+                return res.status(400).json({
+                    error: "E-posta veya şifre hatalı",
+                    status: "error",
+                });
+            }
+
+            // 🔐 RS256 ile token oluşturma
+            const token = jwt.sign(
+                {
+                    userId: user.id,
+                    organizationId: user.organization_id,
+                    email: user.email,
+                    role: user.role,
+                },
+                privateKey,
+                {
+                    algorithm: "RS256",
+                    expiresIn: "24h",
+                }
+            );
+
+            return res.status(200).json({
+                status: "success",
+                message: "Giriş başarılı",
+                token: token,
+                userid: user.id,
+                username: user.name,
+                userRole: user.role,
+                userEmail: user.email,
+                organizationId: user.organization_id,
+                organizationName: user.organization_name,
             });
+
+        } catch (error) {
+            console.error("Login error:", error);
+            return res
+                .status(500)
+                .json({ error: "Sunucu hatası", status: "error" });
+        }
+    });
+
+    // Paketleri listele (public)
+    app.get('/api/packages', async (req, res) => {
+        try {
+            const packages = await connection('packages')
+                .where('is_active', true)
+                .select('id', 'name', 'price', 'billing_period', 'max_staff', 'features');
+            
+            // JSON stringini parse et
+            const parsedPackages = packages.map(pkg => ({
+                ...pkg,
+                features: typeof pkg.features === 'string' ? JSON.parse(pkg.features) : pkg.features
+            }));
+            
+            return res.status(200).json(parsedPackages);
+        } catch (error) {
+            console.error('Paketler çekilirken hata:', error);
+            return res.status(500).json({ error: 'Sunucu hatası oluştu' });
+        }
     });
 
     // HR Offices listesini çekme endpointi
@@ -109,8 +150,186 @@ function methods(app) {
         }
     });
 
-    //Kayıt İşlemleri--şimdilik kullanılmıyor.
-    app.post('/api/register', (req, res) => {
+    // Yeni Kayıt İşlemleri
+    // Adım 1: Organizasyon ve Kullanıcı Kayıt
+    app.post('/api/register', async (req, res) => {
+        try {
+            const {
+                // Organizasyon
+                organization_name,
+                contact_person,
+                email,
+                phone,
+                address,
+                city,
+                tax_number,
+                // Paket
+                package_id,
+                // Kullanıcı
+                name,
+                password,
+                passwordConfirm,
+            } = req.body;
+
+            // Validasyon
+            if (!organization_name || !contact_person || !email || !name || !password) {
+                return res.status(400).json({
+                    error: 'Tüm gerekli alanları doldurunuz',
+                    status: 'error'
+                });
+            }
+
+            if (password !== passwordConfirm) {
+                return res.status(400).json({
+                    error: 'Şifreler eşleşmiyor',
+                    status: 'error'
+                });
+            }
+
+            if (password.length < 6) {
+                return res.status(400).json({
+                    error: 'Şifre en az 6 karakter olmalıdır',
+                    status: 'error'
+                });
+            }
+
+            // Email kontrol
+            const existingOrg = await connection('organizations')
+                .where('email', email)
+                .first();
+
+            const existingUser = await connection('users')
+                .where('email', email)
+                .first();
+
+            if (existingOrg || existingUser) {
+                return res.status(400).json({
+                    error: 'Bu email zaten kayıtlıdır',
+                    status: 'error'
+                });
+            }
+
+            // Paket kontrol
+            const packageExists = await connection('packages')
+                .where('id', package_id)
+                .first();
+
+            if (!packageExists) {
+                return res.status(400).json({
+                    error: 'Seçilen paket bulunamadı',
+                    status: 'error'
+                });
+            }
+
+            // İşlem başlat
+            const trx = await connection.transaction();
+
+            try {
+                // Abonelik dönemini hesapla (30 gün)
+                const subscriptionStart = new Date();
+                const subscriptionEnd = new Date(subscriptionStart);
+                subscriptionEnd.setDate(subscriptionEnd.getDate() + 30);
+
+                // 1. Organizasyon oluştur (aktif olarak, ödeme yapılmış gibi)
+                const [organizationId] = await trx('organizations').insert({
+                    package_id: package_id,
+                    name: organization_name,
+                    contact_person: contact_person,
+                    email: email,
+                    phone: phone || null,
+                    address: address || null,
+                    city: city || null,
+                    tax_number: tax_number || null,
+                    status: 'active', // 🟢 Aktif
+                    subscription_start: connection.fn.now(),
+                    subscription_end: subscriptionEnd.toISOString(),
+                    created_at: connection.fn.now(),
+                    updated_at: connection.fn.now(),
+                });
+
+                // 2. Şifreyi hash'le
+                const passwordHash = await bcrypt.hash(password, 10);
+
+                // 3. Owner kullanıcı oluştur
+                const [userId] = await trx('users').insert({
+                    organization_id: organizationId,
+                    name: name,
+                    email: email,
+                    password_hash: passwordHash,
+                    role: 'owner',
+                    is_active: true,
+                    created_at: connection.fn.now(),
+                    updated_at: connection.fn.now(),
+                });
+
+                // 4. Ödeme kaydı oluştur (başarılı olarak)
+                await trx('payments').insert({
+                    organization_id: organizationId,
+                    package_id: package_id,
+                    amount: packageExists.price,
+                    currency: 'TRY',
+                    payment_method: 'manual_approval',
+                    payment_status: 'success', // 🟢 Başarılı
+                    provider: 'demo',
+                    provider_ref: `DEMO-${organizationId}-${Date.now()}`,
+                    paid_at: connection.fn.now(),
+                    created_at: connection.fn.now(),
+                    updated_at: connection.fn.now(),
+                });
+
+                await trx.commit();
+
+                // 5. JWT token oluştur
+                const token = jwt.sign(
+                    {
+                        userId: userId,
+                        organizationId: organizationId,
+                        email: email,
+                        role: 'owner',
+                    },
+                    privateKey,
+                    {
+                        algorithm: 'RS256',
+                        expiresIn: '24h',
+                    }
+                );
+
+                return res.status(201).json({
+                    status: 'success',
+                    message: 'Kayıt işlemi başarılı! Hoş geldiniz.',
+                    token: token,
+                    organization: {
+                        id: organizationId,
+                        name: organization_name,
+                        status: 'active',
+                        subscription_end: subscriptionEnd,
+                    },
+                    user: {
+                        id: userId,
+                        name: name,
+                        email: email,
+                        role: 'owner',
+                    },
+                    nextStep: 'dashboard',
+                });
+
+            } catch (error) {
+                await trx.rollback();
+                console.error('Transaction error during registration:', error);
+                throw error;
+            }
+
+        } catch (error) {
+            console.error('Kayıt hatası:', error);
+            return res.status(500).json({
+                error: 'Sunucu hatası oluştu: ' + error.message,
+                status: 'error'
+            });
+        }
+    });
+
+    // Eski register endpoint (backward compatibility)
+    app.post('/api/register-old', (req, res) => {
         try {
             const { name, surname, username, password, passwordAgain, email } = req.body;
             if (name === '' || surname === '' || username === '' || password === '' || email === '') {
@@ -135,7 +354,6 @@ function methods(app) {
                     connection('users').insert({ name: name, surname: surname, uname: username, password: hash, email: email, role: '1', active: '1' }).then(() => {
                         var response = {
                             status: 'success',
-                            // message: 'Kayıt islemi tamamlandı. Lütfen e-mail adresinize gelen link ile hesabınızı aktif ediniz.',
                             message: 'Kayıt islemi tamamlandı.',
                             token: token
                         }
@@ -259,42 +477,42 @@ function methods(app) {
         }
     });
 
-    //Kullanıcı bilgilerini veri tabanından çekme islemi
-    app.get('/api/getUser', authenticateToken, (req, res) => {
-        const userid = req.query.id;
-        let profileImage = null; // profileImage'i let ile tanımladık
+    //Kullanıcı bilgilerini veri tabanından çekme islemi - Yeni tablo yapısına uyarlandı
+    app.get('/api/getUser', authenticateToken, async (req, res) => {
+        try {
+            const userid = req.query.id || req.user.userId;
+            let profileImage = null;
 
-        connection.select('*').from('users').where('id', userid).then((user) => {
-            if (user.length === 0) {
+            const user = await connection('users')
+                .where('id', userid)
+                .first();
+
+            if (!user) {
                 return res.status(404).json({ error: 'Kullanıcı bulunamadı', status: 'error' });
             }
-            if (user[0].picture) {
-                profileImage = user[0].picture.toString('base64');
+
+            if (user.picture) {
+                profileImage = user.picture.toString('base64');
             }
 
             const response = {
-                id: user[0].id,
-                name: user[0].name,
-                surname: user[0].surname,
-                email: user[0].email,
-                phone: user[0].phone,
-                sex: user[0].sex,
-                birthdate: user[0].birthdate,
-                address: user[0].address,
+                id: user.id,
+                name: user.name,
+                email: user.email,
                 picture: profileImage,
-                username: user[0].uname,
-                identity: user[0].identity,
-                nationality: user[0].nationality,
-                pass_number: user[0].pass_number,
-                language: user[0].language,
-                dark_mode: user[0].dark_mode,
-                theme: user[0].theme
-            }
+                role: user.role,
+                is_active: user.is_active,
+                organization_id: user.organization_id,
+                language: user.language || 'tr',
+                dark_mode: user.dark_mode || false,
+                theme: user.theme || 'indigo'
+            };
+
             return res.status(200).json({ status: 'success', user: response });
-        }).catch((error) => {
+        } catch (error) {
             console.error('Kullanıcı bilgileri getirilirken bir hata oluştu:', error);
             return res.status(500).json({ error: 'Sunucu hatası', status: 'error' });
-        });
+        }
     });
 
     app.post('/api/change-password', authenticateToken, blockDemoUser, (req, res) => {
@@ -437,6 +655,49 @@ function methods(app) {
         } catch (error) {
             console.error("Dashboard stats error:", error);
             res.status(500).json({ message: "Sunucu hatası" });
+        }
+    });
+
+    // Organizasyon detaylarını getir (owner verification)
+    app.get('/api/organization/:id', authenticateToken, async (req, res) => {
+        try {
+            const { id } = req.params;
+            
+            // Token'daki organizationId ile parametreyi kontrol et
+            if (req.user.organizationId !== parseInt(id)) {
+                return res.status(403).json({
+                    error: 'Bu organizasyona erişim yetkiniz yoktur',
+                    status: 'error'
+                });
+            }
+
+            const organization = await connection('organizations')
+                .where('id', id)
+                .first();
+
+            if (!organization) {
+                return res.status(404).json({
+                    error: 'Organizasyon bulunamadı',
+                    status: 'error'
+                });
+            }
+
+            const payment = await connection('payments')
+                .where('organization_id', id)
+                .orderBy('created_at', 'desc')
+                .first();
+
+            return res.status(200).json({
+                status: 'success',
+                organization,
+                payment
+            });
+        } catch (error) {
+            console.error('Organizasyon getirme hatası:', error);
+            return res.status(500).json({
+                error: 'Sunucu hatası oluştu',
+                status: 'error'
+            });
         }
     });
 
